@@ -45,7 +45,22 @@ jobs:
           tags: |
             ${{ steps.extract_tag.outputs.TAG_NAME }}
             latest
+      - name: Prepare Buildx cache
+        id: cache
+        run: |
+          job_cache="$(mktemp -d "${RUNNER_TEMP%/}/buildx-cache-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-XXXXXX")"
+          store="$(dirname "${RUNNER_TEMP%/}")/.buildx-cache/${GITHUB_REPOSITORY}/hybrid"
+          echo "JOB_CACHE=${job_cache}" >> "$GITHUB_OUTPUT"
+          echo "STORE=${store}" >> "$GITHUB_OUTPUT"
+          (
+            mkdir -p "${store}" &&
+            exec 9>> "${store}/lock" &&
+            flock -w 30 9 &&
+            [[ -f "${store}/current/index.json" ]] &&
+            mv -T "${store}/current" "${job_cache}/from"
+          ) || true
       - name: Build and push Docker image (amd64/arm64)
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
@@ -55,12 +70,34 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           provenance: false
           sbom: false
-          cache-from: type=local,src=/tmp/.buildx-cache
-          cache-to: type=local,dest=/tmp/.buildx-cache-new,mode=max
+          cache-from: type=local,src=${{ steps.cache.outputs.JOB_CACHE }}/from
+          cache-to: type=local,dest=${{ steps.cache.outputs.JOB_CACHE }}/to,mode=max
           build-args: |
             COMMIT_SHA=${{ github.sha }}
-      - name: Rotate Buildx cache
+      - name: Save and clean up Buildx cache
         if: always()
+        env:
+          JOB_CACHE: ${{ steps.cache.outputs.JOB_CACHE }}
+          STORE: ${{ steps.cache.outputs.STORE }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
         run: |
-          rm -rf /tmp/.buildx-cache
-          mv /tmp/.buildx-cache-new /tmp/.buildx-cache || true
+          if [[ -z "${JOB_CACHE}" || "${JOB_CACHE}" != "${RUNNER_TEMP%/}"/buildx-cache-* || ! -d "${JOB_CACHE}" ]]; then
+            exit 0
+          fi
+          saved=""
+          if [[ "${BUILD_OUTCOME}" == "success" && -f "${JOB_CACHE}/to/index.json" ]]; then
+            saved="${JOB_CACHE}/to"
+          elif [[ -f "${JOB_CACHE}/from/index.json" ]]; then
+            saved="${JOB_CACHE}/from"
+          fi
+          if [[ -n "${saved}" && -d "${STORE}" ]]; then
+            (
+              exec 9>> "${STORE}/lock" || exit 0
+              flock -w 30 9 || exit 0
+              if [[ "${saved}" == "${JOB_CACHE}/to" ]]; then
+                rm -rf -- "${STORE}/current" || exit 0
+              fi
+              [[ -e "${STORE}/current" ]] || mv -T "${saved}" "${STORE}/current"
+            ) || true
+          fi
+          rm -rf -- "${JOB_CACHE}"
